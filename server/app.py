@@ -14,11 +14,12 @@ Variables de entorno:
   MAX_QUEUE       trabajos en cola como máximo (por defecto 50)
   WAIT_MAX        segundos que espera una petición con wait=true (por defecto 100)
   JOB_TTL         segundos que se guardan los resultados (por defecto 3600)
+  MEMORY_MB       RAM de la máquina en MB (por defecto se lee del contenedor)
 """
+import contextlib
 import hmac
 import json
 import os
-import queue
 import secrets
 import sys
 import threading
@@ -41,8 +42,12 @@ def _env_int(name, default):
 
 
 PORT = _env_int("PORT", 8080)
-SECRET = os.environ.get("SECRET_PATH", "").strip("/")
-KEYS = [k.strip() for k in os.environ.get("API_KEYS", "").split(",") if k.strip()]
+# Valores fijos por defecto (las variables de entorno los reemplazan si se definen).
+DEFAULT_SECRET_PATH = "SYEmKMBaglWNrTfx"
+DEFAULT_API_KEY = "PENEDEOBFLURAPHGG9377JXVJSkdgk"
+
+SECRET = (os.environ.get("SECRET_PATH") or DEFAULT_SECRET_PATH).strip("/")
+KEYS = [k.strip() for k in (os.environ.get("API_KEYS") or DEFAULT_API_KEY).split(",") if k.strip()]
 WORKERS = max(1, _env_int("WORKERS", os.cpu_count() or 1))
 JOB_TIMEOUT = _env_int("JOB_TIMEOUT", 600)
 MAX_BYTES = _env_int("MAX_SCRIPT_MB", 8) * 1024 * 1024
@@ -60,32 +65,80 @@ if not KEYS:
 PREFIX = "/" + SECRET
 
 # ---------------------------------------------------------------------------
-# Cola de trabajos: WORKERS hilos, cada uno lanza el motor como subproceso,
-# así se usan todos los núcleos de la máquina donde corre el contenedor.
+# Planificador: cada trabajo lanza el motor como subproceso en esta máquina
+# (su CPU y su RAM). Entra un trabajo nuevo solo si hay núcleo libre (WORKERS)
+# y si su RAM estimada cabe junto a los que ya corren; un trabajo grande espera
+# hasta poder correr solo. Si un paso se queda sin RAM, el trabajo pide la
+# máquina para él solo (exclusive) y lo reintenta, aunque tarde más.
+
+MEMORY_MB = runner.memory_limit_mb()
+MEM_BUDGET = max(256, int(MEMORY_MB * 0.9) - 100)    # lo que queda para los motores
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
-QUEUE = queue.Queue()
+QUEUE = []                      # ids en orden de llegada
+COND = threading.Condition()
+STATE = {"running": 0, "reserved": 0, "exclusive": 0}
 
 
-def _worker():
+def _can_start(est):
+    if STATE["exclusive"] or STATE["running"] >= WORKERS:
+        return False
+    return STATE["running"] == 0 or STATE["reserved"] + est <= MEM_BUDGET
+
+
+EXCL = threading.Lock()
+
+
+@contextlib.contextmanager
+def _exclusive():
+    """Espera a que este trabajo sea el único corriendo y bloquea la entrada de otros.
+    Mientras espera no cuenta como "corriendo", así dos trabajos que lo piden a la
+    vez se turnan en lugar de esperarse uno al otro."""
+    with COND:
+        STATE["running"] -= 1
+        STATE["exclusive"] += 1
+        COND.notify_all()
+    EXCL.acquire()
+    try:
+        with COND:
+            COND.wait_for(lambda: STATE["running"] == 0)
+            STATE["running"] += 1
+        yield
+    finally:
+        EXCL.release()
+        with COND:
+            STATE["exclusive"] -= 1
+            COND.notify_all()
+
+
+def _run_job(job):
+    try:
+        res = runner.deobfuscate(job.pop("_source"), engine=job["engine"], timeout=JOB_TIMEOUT,
+                                 exclusive=_exclusive)
+        job["result"] = res
+        job["status"] = "done" if res["success"] else "failed"
+    except Exception as exc:  # noqa: BLE001
+        job["result"] = {"success": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        job["status"] = "failed"
+    job["finished"] = time.time()
+    with COND:
+        STATE["running"] -= 1
+        STATE["reserved"] -= job["est"]
+        COND.notify_all()
+    job["event"].set()
+
+
+def _dispatcher():
     while True:
-        job_id = QUEUE.get()
-        with JOBS_LOCK:
-            job = JOBS.get(job_id)
-        if job is None:
-            continue
+        with COND:
+            COND.wait_for(lambda: QUEUE and _can_start(JOBS[QUEUE[0]]["est"]))
+            job = JOBS[QUEUE.pop(0)]
+            STATE["running"] += 1
+            STATE["reserved"] += job["est"]
         job["status"] = "running"
         job["started"] = time.time()
-        try:
-            res = runner.deobfuscate(job.pop("_source"), engine=job["engine"], timeout=JOB_TIMEOUT)
-            job["result"] = res
-            job["status"] = "done" if res["success"] else "failed"
-        except Exception as exc:  # noqa: BLE001
-            job["result"] = {"success": False, "error": "%s: %s" % (type(exc).__name__, exc)}
-            job["status"] = "failed"
-        job["finished"] = time.time()
-        job["event"].set()
+        threading.Thread(target=_run_job, args=(job,), daemon=True).start()
 
 
 def _janitor():
@@ -103,10 +156,13 @@ def submit(source, engine):
         return None
     job_id = uuid.uuid4().hex
     job = {"id": job_id, "status": "queued", "engine": engine, "created": time.time(),
-           "_source": source, "event": threading.Event(), "size": len(source)}
-    with JOBS_LOCK:
-        JOBS[job_id] = job
-    QUEUE.put(job_id)
+           "_source": source, "event": threading.Event(), "size": len(source),
+           "est": runner.estimate_mb(len(source))}
+    with COND:
+        with JOBS_LOCK:
+            JOBS[job_id] = job
+        QUEUE.append(job_id)
+        COND.notify_all()
     return job
 
 
@@ -121,6 +177,10 @@ def public(job, with_logs=False):
     else:
         ahead = sum(1 for j in JOBS.values() if j["status"] == "queued" and j["created"] < job["created"])
         out["position"] = ahead
+        out["memory_estimate_mb"] = job["est"]
+        if job["est"] > MEM_BUDGET:
+            out["note"] = ("script grande (~%d MB de RAM estimados, la máquina tiene %d MB): corre solo "
+                           "y, si no cabe, se entrega la traza" % (job["est"], MEMORY_MB))
     return out
 
 
@@ -201,7 +261,9 @@ class Handler(BaseHTTPRequestHandler):
             busy = sum(1 for j in JOBS.values() if j["status"] == "running")
             queued = sum(1 for j in JOBS.values() if j["status"] == "queued")
             self._send(200, {"ok": True, "workers": WORKERS, "running": busy, "queued": queued,
-                             "cpus": os.cpu_count()})
+                             "cpus": os.cpu_count(), "memory_mb": MEMORY_MB,
+                             "memory_reserved_mb": STATE["reserved"],
+                             "max_script_kb_full": int((MEM_BUDGET - 120) / 0.75)})
             return
         if not self._authed(qs):
             self._send(401, {"error": "API key inválida o ausente (header X-API-Key o ?key=)"})
@@ -284,12 +346,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    for _ in range(WORKERS):
-        threading.Thread(target=_worker, daemon=True).start()
+    threading.Thread(target=_dispatcher, daemon=True).start()
     threading.Thread(target=_janitor, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
-    print("[+] escuchando en :%d con %d workers (CPU: %s)" % (PORT, WORKERS, os.cpu_count()), flush=True)
+    print("[+] escuchando en :%d con %d workers (CPU: %s, RAM: %d MB, scripts de hasta ~%d KB "
+          "se reconstruyen completos)" % (PORT, WORKERS, os.cpu_count(), MEMORY_MB,
+                                          (MEM_BUDGET - 120) / 0.75), flush=True)
     srv.serve_forever()
 
 

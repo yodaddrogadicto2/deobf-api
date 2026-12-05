@@ -29,14 +29,35 @@ Probado (Linux, Luau 0.739 parcheado):
 
 1. Sube esta carpeta a un repo **privado** de GitHub.
 2. En Railway: **New Project → Deploy from GitHub repo**. Detecta el `Dockerfile` solo; el primer build tarda unos 5 min porque compila Luau.
-3. En **Variables** pon:
-   - `SECRET_PATH`: una cadena larga y aleatoria, por ejemplo `k7Qm2xV9pLr4Tz8w`. Es la parte "escondida" de la URL.
-   - `API_KEYS`: una o varias claves separadas por coma.
-   - Opcionales: `WORKERS` (por defecto, los núcleos de CPU), `JOB_TIMEOUT` (600), `MAX_SCRIPT_MB` (8), `MAX_QUEUE` (50), `WAIT_MAX` (100).
+3. La ruta secreta y la clave ya vienen fijas en `server/app.py`, así que no hace falta configurar nada:
+   - Ruta: `SYEmKMBaglWNrTfx`
+   - Clave (header `X-API-Key`): `PENEDEOBFLURAPHGG9377JXVJSkdgk`
+   - Si defines las variables `SECRET_PATH` o `API_KEYS` en Railway, reemplazan esos valores. **Mantén el repo privado:** la clave está en el código.
+   - Variables opcionales: `WORKERS` (por defecto, los núcleos de CPU), `JOB_TIMEOUT` (600), `MAX_SCRIPT_MB` (8), `MAX_QUEUE` (50), `WAIT_MAX` (100).
 4. **Settings → Networking → Generate Domain**.
-5. La documentación queda en `https://TU-DOMINIO.up.railway.app/SECRET_PATH/docs`. Cualquier otra ruta responde 404 vacío y `robots.txt` bloquea a los buscadores.
+5. La documentación queda en `https://TU-DOMINIO.up.railway.app/SYEmKMBaglWNrTfx/docs` y la API en `https://TU-DOMINIO.up.railway.app/SYEmKMBaglWNrTfx/api/deobfuscate`. Cualquier otra ruta responde 404 vacío y `robots.txt` bloquea a los buscadores.
 
 Para generar valores aleatorios: `python3 -c "import secrets;print(secrets.token_urlsafe(16))"`
+
+## RAM y scripts grandes
+
+Medido con el motor caomod (pico de RAM de todo el proceso):
+
+| Script | RAM | Tiempo (2 vCPU) |
+|---|---|---|
+| 148 KB (v14.9) | 206 MB | 40 s |
+| 500 KB (v15) | 494 MB | 58 s |
+| 1.07 MB (v15) | 835 MB | 156 s |
+| 1.62 MB (v15) | 1.3 GB | 309 s |
+
+La regla es ~120 MB + 0.75 MB por KB. Casi todo es el reconstructor de código (Python); la traza sola usa unas 3 veces menos.
+
+- El servidor lee la RAM real del contenedor (o `MEMORY_MB`) y solo arranca un trabajo si su RAM estimada cabe junto a los que ya corren. Los grandes esperan a correr solos.
+- Si un motor se queda sin RAM (el kernel lo mata, `MemoryError`, etc.), el trabajo espera a quedar solo en la máquina y lo reintenta una vez. Si sigue sin caber, salta los motores completos y entrega la traza, con un aviso en `warnings`.
+- Los subprocesos tienen `oom_score_adj=1000`, así que si falta RAM el kernel mata al motor y no al servidor.
+- No se puede reconstruir "por partes": la VM de Luraph se descifra entera en un solo proceso y el reconstructor arma el script como un árbol de funciones anidadas.
+
+Con 512 MB (Railway Free) se reconstruyen completos los scripts de hasta ~320 KB. Los más grandes salen como traza.
 
 ## CPU
 
@@ -46,10 +67,10 @@ Para usar el CPU de **otro servidor** (por ejemplo el VPS donde corre tu bot), c
 
 ```
 docker build -t deobf-api .
-docker run -d -p 8080:8080 -e SECRET_PATH=... -e API_KEYS=... deobf-api
+docker run -d -p 8080:8080 deobf-api
 ```
 
-El bot llama a `http://localhost:8080/SECRET_PATH/api/deobfuscate`.
+El bot llama a `http://localhost:8080/SYEmKMBaglWNrTfx/api/deobfuscate`.
 
 ## Vercel y Lovable
 
@@ -63,5 +84,5 @@ En los dos casos, la web llama a la API de Railway (ejemplos en `/docs`).
 Necesitas Python 3.10+, Node 18+, cmake, ninja y g++. Compila Luau con `python3 docker/patch_luau.py` siguiendo los pasos del `Dockerfile`, copia `luau` y `luau-ast` a `engines/caomod/bin/` y `engines/lc/bin/`, y luego:
 
 ```
-SECRET_PATH=test API_KEYS=clave python3 server/app.py
+python3 server/app.py
 ```
